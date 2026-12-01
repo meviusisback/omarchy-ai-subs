@@ -4,6 +4,7 @@ import QtQuick.Effects
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Hermes provider usage/balance in the Omarchy bar.
@@ -20,11 +21,11 @@ Panel {
   implicitWidth: root.barShowsData ? Math.max(dataButton.implicitWidth, Style.space(120)) : button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color dim: Qt.darker(foreground, 1.55)
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
-  readonly property color track: Style.selectedFillFor(foreground, Color.accent)
+  readonly property color track: Style.selectedFillFor(foreground, Commons.Color.accent)
 
   property var providers: []
   property var cnHolidays: []
@@ -186,7 +187,7 @@ Panel {
   function usageTone(ratio) {
     if (!(ratio >= 0)) return root.dim
     if (ratio >= 0.9) return root.urgent
-    if (ratio >= 0.7) return Color.accent
+    if (ratio >= 0.7) return Commons.Color.accent
     return root.foreground
   }
 
@@ -536,7 +537,7 @@ Panel {
       id: chipLabel
       anchors.centerIn: parent
       text: chip.label
-      color: chip.selected ? Color.background : root.dim
+      color: chip.selected ? Commons.Color.background : root.dim
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
       font.bold: chip.selected
@@ -601,7 +602,7 @@ Panel {
           visible: !badge.hasLogo || providerMark.status !== Image.Ready
           text: block.p.display
           textFormat: Text.PlainText
-          color: Color.accent
+          color: Commons.Color.accent
           font.family: root.fontFamily
           font.pixelSize: Style.font.subtitle
           font.bold: true
