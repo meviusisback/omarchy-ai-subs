@@ -897,7 +897,14 @@ class TestFindBwsBinary(ConfinementTestCase):
         with open(binary, "w", encoding="utf-8") as fh:
             fh.write("#!/bin/sh\necho '[]'\n")
         os.chmod(binary, mode)
+        self.write_facts(version)
         return binary
+
+    def write_facts(self, entry):
+        facts = os.path.join(self.tools, "facts.json")
+        with open(facts, "w", encoding="utf-8") as fh:
+            json.dump({"packages": {"bws": {"entry": entry}}}, fh)
+        os.chmod(facts, 0o600)
 
     def test_accepts_owned_unwritable_pinned_binary(self):
         binary = self.write_bws()
@@ -911,6 +918,7 @@ class TestFindBwsBinary(ConfinementTestCase):
         linkdir = os.path.join(self.tools, "bws-9.9.9-evil")
         os.mkdir(linkdir, 0o755)
         os.symlink(outside, os.path.join(linkdir, "bws"))
+        self.write_facts("bws-9.9.9-evil")
         self.assertIsNone(fetch_usage._find_bws_binary())
 
     def test_skips_symlinked_parent(self):
@@ -921,10 +929,48 @@ class TestFindBwsBinary(ConfinementTestCase):
             fh.write("#!/bin/sh\necho '[]'\n")
         os.chmod(binary, 0o755)
         os.symlink(real, os.path.join(self.tools, "bws-9.9.9-evil"))
+        self.write_facts("bws-9.9.9-evil")
         self.assertIsNone(fetch_usage._find_bws_binary())
 
     def test_skips_group_writable_binary(self):
         self.write_bws(mode=0o775)
+        self.assertIsNone(fetch_usage._find_bws_binary())
+
+    def test_skips_hard_linked_binary(self):
+        binary = self.write_bws()
+        os.link(binary, binary + ".second-link")
+        self.assertIsNone(fetch_usage._find_bws_binary())
+
+    def test_skips_world_writable_binary(self):
+        self.write_bws(mode=0o777)
+        self.assertIsNone(fetch_usage._find_bws_binary())
+
+    def test_skips_world_writable_version_directory(self):
+        binary = self.write_bws()
+        os.chmod(os.path.dirname(binary), 0o777)
+        self.assertIsNone(fetch_usage._find_bws_binary())
+
+    def test_skips_group_writable_version_directory(self):
+        binary = self.write_bws()
+        os.chmod(os.path.dirname(binary), 0o775)
+        self.assertIsNone(fetch_usage._find_bws_binary())
+
+    def test_rejects_file_owned_by_another_user(self):
+        binary = self.write_bws()
+        st = os.stat(binary)
+        self.assertFalse(fetch_usage._bws_file_is_trusted(st, os.getuid() + 1))
+
+    def test_facts_entry_is_a_name_not_a_glob(self):
+        # A glob-looking entry is not a directory name: it must select nothing
+        # even though the matching pinned binary exists.
+        self.write_bws()
+        self.write_facts("bws-*")
+        self.assertIsNone(fetch_usage._find_bws_binary())
+
+    def test_skips_group_writable_facts_file(self):
+        self.write_bws()
+        facts = os.path.join(self.tools, "facts.json")
+        os.chmod(facts, 0o664)
         self.assertIsNone(fetch_usage._find_bws_binary())
 
     def test_skips_untrusted_tools_dir(self):
