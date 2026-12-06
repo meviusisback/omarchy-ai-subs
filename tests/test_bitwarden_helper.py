@@ -644,6 +644,27 @@ class TestTempDirHygiene(unittest.TestCase):
         self.assertTrue(os.path.islink(link),
                         "the symlink itself should be left alone")
 
+    def test_run_directory_creation_is_bound_to_the_verified_parent(self):
+        self._make_private_parent()
+        root_info = fetch_usage._bws_private_root()
+        self.assertIsNotNone(root_info)
+        verified_path, root_fd = root_info
+        self.addCleanup(os.close, root_fd)
+        moved = verified_path + ".moved"
+        os.rename(verified_path, moved)
+        os.mkdir(verified_path, 0o700)
+        os.chmod(verified_path, 0o700)
+        opened = fetch_usage._bws_make_run_dir(verified_path, root_fd)
+        self.assertIsNotNone(opened)
+        run_path, lock_fd = opened
+        self.addCleanup(os.close, lock_fd)
+        name = os.path.basename(run_path)
+        self.assertEqual(os.listdir(moved), [name],
+                         "the run directory was not created relative to the "
+                         "verified parent descriptor")
+        self.assertEqual(os.listdir(verified_path), [],
+                         "the parent name was re-resolved after verification")
+
     def test_refuses_when_private_parent_cannot_be_created(self):
         now = time.time()
         outside = os.path.join(self.root, "ai-subs-bws-stale-outside")

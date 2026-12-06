@@ -520,17 +520,22 @@ class TestProductionTrustDefaults(unittest.TestCase):
     def setUpClass(cls):
         home = fetch_usage._home_dir()
         if not home:
+            print("SKIPPED: no home directory to anchor the production-default "
+                  "fixture — 18 tests did not run", file=sys.stderr)
             raise unittest.SkipTest("no home directory to anchor the fixture")
         cls.home = home
         try:
             cls.base = tempfile.mkdtemp(dir=home, prefix=".ai-subs-credtest-")
         except OSError as exc:
+            print(f"SKIPPED: home directory is not writable ({exc}) — 18 "
+                  f"production-default reader tests did not run",
+                  file=sys.stderr)
             raise unittest.SkipTest(f"home directory not writable: {exc}")
         os.chmod(cls.base, 0o700)
         if fetch_usage._trusted_dir(cls.base) is None:
             shutil.rmtree(cls.base, ignore_errors=True)
-            print("SKIPPED: home directory chain is not trusted here — the "
-                  "production-default reader coverage did not run",
+            print("SKIPPED: home directory chain is not trusted here — 18 "
+                  "production-default reader tests did not run",
                   file=sys.stderr)
             raise unittest.SkipTest("fixture chain is not trusted in this environment")
 

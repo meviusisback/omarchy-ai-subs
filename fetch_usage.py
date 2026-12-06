@@ -2019,15 +2019,31 @@ _BWS_PRUNE_AFTER_SECONDS = 3600.0
 _BWS_PRIVATE_ROOT_NAME = f"meviusisback.ai-subs-{os.getuid()}"
 
 
-def _bws_private_root() -> str | None:
-    """Return this plugin's private 0700 temp parent, creating it if absent.
+def _bws_private_root() -> tuple[str, int] | None:
+    """Return ``(path, fd)`` for the verified private 0700 temp parent.
 
     ``os.mkdir`` is the exclusive creation primitive on POSIX: it fails with
     ``EEXIST`` instead of adopting whatever is already there, which is the
     O_EXCL semantics we need.  An existing entry is accepted only after an
     ``lstat`` proves it is a directory (not a symlink) owned by the invoking
-    user with mode exactly 0700; anything else is refused.  ``None`` means the
-    caller must not use or scan the shared temp directory instead.
+    user with mode exactly 0700.  The path is then opened
+    ``O_DIRECTORY|O_NOFOLLOW`` and re-proved by ``fstat`` against the ``lstat``
+    identity (device and inode, plus owner and mode), so callers create run
+    directories relative to that descriptor instead of re-resolving the name.
+    Anything else is refused; ``None`` means the caller must not use or scan
+    the shared temp directory instead.
+
+    Accepted limits (deliberate, do not "fix" without a design change):
+
+    * The parent name is predictable, so a same-uid process can pre-create this
+      exact path.  That is the same user's boundary, not a privilege crossing:
+      such a process can already place or remove its own files there, and only
+      user-owned directories inside this parent are pruned.  A random suffix
+      recorded in a pointer file would add no user boundary.
+    * A live process that leaks its lock fd pins its own run directory
+      indefinitely.  That is one bounded directory per leaked process, and a
+      deliberate trade: a pruner that ignored a held lock could delete the
+      state of a run that is still executing.
     """
     path = os.path.join(tempfile.gettempdir(), _BWS_PRIVATE_ROOT_NAME)
     uid = os.getuid()
@@ -2051,28 +2067,68 @@ def _bws_private_root() -> str | None:
               f"expected a 0700 directory owned by uid {uid}",
               file=sys.stderr)
         return None
-    return path
+    try:
+        root_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY
+                          | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        print(f"hermes-usage: private temp directory {path} is not usable: "
+              f"{exc}", file=sys.stderr)
+        return None
+    try:
+        opened = os.fstat(root_fd)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            os.close(root_fd)
+        print(f"hermes-usage: private temp directory {path} is not usable: "
+              f"{exc}", file=sys.stderr)
+        return None
+    if ((opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino)
+            or not stat.S_ISDIR(opened.st_mode)
+            or opened.st_uid != uid
+            or stat.S_IMODE(opened.st_mode) != 0o700):
+        with contextlib.suppress(OSError):
+            os.close(root_fd)
+        print(f"hermes-usage: private temp directory {path} is not usable: "
+              f"it changed after verification", file=sys.stderr)
+        return None
+    return path, root_fd
 
 
-def _bws_make_run_dir(root: str) -> tuple[str, int] | None:
+def _bws_make_run_dir(root: str, root_fd: int) -> tuple[str, int] | None:
     """Create one run directory under *root* and hold its live-run lock.
 
-    The returned descriptor holds an exclusive ``flock`` on ``.lock`` for the
+    The name is random and created with ``os.mkdir(..., dir_fd=root_fd)``:
+    creation is relative to the verified parent descriptor, so renaming the
+    parent path after verification cannot redirect the new directory.  The
+    returned descriptor holds an exclusive ``flock`` on ``.lock`` for the
     lifetime of the run.  The pruner takes the same lock non-blocking: a
     SIGKILLed run releases it automatically, while a live run stays protected.
     """
+    name = f"run-{os.urandom(16).hex()}"
+    path = os.path.join(root, name)
+    lock_fd: int | None = None
     try:
-        path = tempfile.mkdtemp(prefix="run-", dir=root)
-        os.chmod(path, 0o700)
-        lock_fd = os.open(os.path.join(path, ".lock"),
-                          os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                          | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        os.mkdir(name, 0o700, dir_fd=root_fd)
+        os.chmod(name, 0o700, dir_fd=root_fd)
+        run_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY
+                         | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root_fd)
+        try:
+            lock_fd = os.open(".lock",
+                              os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                              | os.O_CLOEXEC | os.O_NOFOLLOW,
+                              0o600, dir_fd=run_fd)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(run_fd)
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
         print(f"hermes-usage: cannot create a private run directory under "
               f"{root}: {exc}", file=sys.stderr)
-        if "path" in locals():
-            shutil.rmtree(path, ignore_errors=True)
+        if lock_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(lock_fd)
+        with contextlib.suppress(OSError):
+            shutil.rmtree(name, dir_fd=root_fd, ignore_errors=True)
         return None
     return path, lock_fd
 
@@ -2128,13 +2184,20 @@ def _fetch_bws_secrets(fd: int, token: str, project: str,
     """
     tmpdir: str | None = None
     lock_fd: int | None = None
+    root_fd: int | None = None
     try:
-        root = _bws_private_root()
-        if root is None:
+        root_info = _bws_private_root()
+        if root_info is None:
             print("hermes-usage: bitwarden fetch failed: no private temp "
                   "directory", file=sys.stderr)
             return None
-        opened = _bws_make_run_dir(root)
+        root, root_fd = root_info
+        try:
+            opened = _bws_make_run_dir(root, root_fd)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(root_fd)
+            root_fd = None
         if opened is None:
             print("hermes-usage: bitwarden fetch failed: no private run "
                   "directory", file=sys.stderr)
@@ -2239,34 +2302,39 @@ def _prune_stale_bws_dirs(now: float | None = None,
     and ``shutil.rmtree`` removes a planted link itself without touching its
     target.
     """
-    root = _bws_private_root()
-    if root is None:
+    root_info = _bws_private_root()
+    if root_info is None:
         print("hermes-usage: refusing stale temp cleanup — the shared temp "
               "directory is not scanned", file=sys.stderr)
         return 0
+    root, root_fd = root_info
     uid = os.getuid()
     current = time.time() if now is None else now
     removed = 0
     try:
-        entries = list(os.scandir(root))
-    except OSError as exc:
-        print(f"hermes-usage: refusing stale temp cleanup: cannot list {root}: "
-              f"{exc}", file=sys.stderr)
-        return 0
-    for entry in entries:
         try:
-            st = entry.stat(follow_symlinks=False)
-            if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+            entries = list(os.scandir(root))
+        except OSError as exc:
+            print(f"hermes-usage: refusing stale temp cleanup: cannot list "
+                  f"{root}: {exc}", file=sys.stderr)
+            return 0
+        for entry in entries:
+            try:
+                st = entry.stat(follow_symlinks=False)
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+                    continue
+                if current - st.st_mtime < max_age:
+                    continue
+                if _bws_run_is_locked(entry.path):
+                    continue
+                shutil.rmtree(entry.path, ignore_errors=True)
+                removed += 1
+            except OSError:
                 continue
-            if current - st.st_mtime < max_age:
-                continue
-            if _bws_run_is_locked(entry.path):
-                continue
-            shutil.rmtree(entry.path, ignore_errors=True)
-            removed += 1
-        except OSError:
-            continue
-    return removed
+        return removed
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(root_fd)
 
 
 def load_bitwarden_provider_keys(env_dir: str, wanted: set[str]) -> bool:
