@@ -10,6 +10,8 @@ deletion sweep sets it, so the same assertions can be run against a mutated
 copy of ``fetch_usage.py``.
 """
 
+import contextlib
+import fcntl
 import importlib.util
 import io
 import json
@@ -519,28 +521,149 @@ class TestExecutedDescriptor(BwsTestCase):
 
 
 class TestTempDirHygiene(unittest.TestCase):
-    def test_prunes_only_old_private_dirs(self):
-        root = tempfile.gettempdir()
+    """Cleanup is confined to the plugin's private parent and live runs survive.
+
+    The fixture replaces ``tempfile.gettempdir`` so the real shared temp
+    directory is never touched by the tests.
+    """
+
+    # Both are comfortably either side of the implementation's one-hour
+    # threshold; the tests deliberately do not import it so that they fail on
+    # the 1.5.3 behaviour rather than on a missing symbol.
+    STALE_AGE = 7200.0
+    FRESH_AGE = 60.0
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="ai-subs-prune-test-")
+        os.chmod(self.root, 0o700)
+        self.addCleanup(shutil.rmtree, self.root, True)
+        patcher = mock.patch.object(
+            fetch_usage.tempfile, "gettempdir", return_value=self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.private = os.path.join(
+            self.root, f"meviusisback.ai-subs-{os.getuid()}")
+
+    def _make_private_parent(self):
+        os.mkdir(self.private, 0o700)
+        os.chmod(self.private, 0o700)
+        return self.private
+
+    def _make_run(self, name, *, now, age, lock=False):
+        path = os.path.join(self.private, name)
+        os.mkdir(path, 0o700)
+        os.chmod(path, 0o700)
+        if lock:
+            fd = os.open(os.path.join(path, ".lock"),
+                         os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.addCleanup(os.close, fd)
+        stamp = now - age
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def test_shared_temp_root_directory_is_not_touched(self):
+        outside = os.path.join(self.root, "ai-subs-bws-stale-outside")
+        os.mkdir(outside, 0o700)
+        os.chmod(outside, 0o700)
         now = time.time()
-        stale = tempfile.mkdtemp(prefix="ai-subs-bws-test-stale-", dir=root)
-        fresh = tempfile.mkdtemp(prefix="ai-subs-bws-test-fresh-", dir=root)
-        other = tempfile.mkdtemp(prefix="other-test-", dir=root)
-        link = os.path.join(root, "ai-subs-bws-test-link")
-        self.addCleanup(shutil.rmtree, stale, True)
-        self.addCleanup(shutil.rmtree, fresh, True)
-        self.addCleanup(shutil.rmtree, other, True)
-        self.addCleanup(lambda: os.path.lexists(link) and os.unlink(link))
-        os.chmod(stale, 0o700)
-        os.chmod(fresh, 0o700)
-        old = now - 7200
-        os.utime(stale, (old, old))
-        os.symlink(other, link)
-        removed = fetch_usage._prune_stale_bws_dirs(now=now, max_age=3600)
-        self.assertGreaterEqual(removed, 1)
+        stamp = now - (self.STALE_AGE)
+        os.utime(outside, (stamp, stamp))
+        self._make_private_parent()
+        inactive = self._make_run(
+            "run-inactive", now=now,
+            age=self.STALE_AGE)
+        removed = fetch_usage._prune_stale_bws_dirs(now=now)
+        self.assertEqual(removed, 1)
+        self.assertFalse(os.path.exists(inactive))
+        self.assertTrue(os.path.isdir(outside),
+                        "a prefixed directory outside the private parent "
+                        "was treated as ours")
+
+    def test_young_directory_is_not_removed(self):
+        now = time.time()
+        self._make_private_parent()
+        fresh = self._make_run("run-fresh", now=now, age=self.FRESH_AGE)
+        stale = self._make_run(
+            "run-stale", now=now,
+            age=self.STALE_AGE)
+        removed = fetch_usage._prune_stale_bws_dirs(now=now)
+        self.assertEqual(removed, 1)
+        self.assertTrue(os.path.isdir(fresh),
+                        "a run younger than the threshold was removed")
         self.assertFalse(os.path.exists(stale))
-        self.assertTrue(os.path.exists(fresh))
-        self.assertTrue(os.path.exists(other))
-        self.assertTrue(os.path.lexists(link))
+
+    def test_live_lock_is_not_removed(self):
+        now = time.time()
+        self._make_private_parent()
+        locked = self._make_run(
+            "run-live", now=now,
+            age=self.STALE_AGE, lock=True)
+        stale = self._make_run(
+            "run-stale", now=now,
+            age=self.STALE_AGE)
+        removed = fetch_usage._prune_stale_bws_dirs(now=now)
+        self.assertEqual(removed, 1)
+        self.assertTrue(os.path.isdir(locked),
+                        "a directory held by a live run was removed")
+        self.assertTrue(os.path.exists(os.path.join(locked, ".lock")))
+        self.assertFalse(os.path.exists(stale))
+
+    def test_inactive_directory_is_removed(self):
+        now = time.time()
+        self._make_private_parent()
+        inactive = self._make_run(
+            "run-inactive", now=now,
+            age=self.STALE_AGE)
+        removed = fetch_usage._prune_stale_bws_dirs(now=now)
+        self.assertEqual(removed, 1)
+        self.assertFalse(os.path.exists(inactive))
+
+    def test_symlink_outside_private_parent_is_not_followed(self):
+        now = time.time()
+        self._make_private_parent()
+        target = os.path.join(self.root, "outside-target")
+        os.mkdir(target, 0o700)
+        os.chmod(target, 0o700)
+        sentinel = os.path.join(target, "keep")
+        with open(sentinel, "w", encoding="utf-8") as fh:
+            fh.write("not ours\n")
+        stamp = now - (self.STALE_AGE)
+        os.utime(target, (stamp, stamp))
+        link = os.path.join(self.private, "run-link")
+        os.symlink(target, link)
+        stale = self._make_run(
+            "run-stale", now=now,
+            age=self.STALE_AGE)
+        removed = fetch_usage._prune_stale_bws_dirs(now=now)
+        self.assertEqual(removed, 1)
+        self.assertFalse(os.path.exists(stale))
+        self.assertTrue(os.path.exists(sentinel),
+                        "the symlink target was removed")
+        self.assertTrue(os.path.isdir(target))
+        self.assertTrue(os.path.islink(link),
+                        "the symlink itself should be left alone")
+
+    def test_refuses_when_private_parent_cannot_be_created(self):
+        now = time.time()
+        outside = os.path.join(self.root, "ai-subs-bws-stale-outside")
+        os.mkdir(outside, 0o700)
+        os.chmod(outside, 0o700)
+        stamp = now - (self.STALE_AGE)
+        os.utime(outside, (stamp, stamp))
+        # A regular file where the private parent belongs: mkdir(EEXIST) then
+        # the lstat check must refuse instead of scanning the shared root.
+        with open(self.private, "w", encoding="utf-8") as fh:
+            fh.write("not a directory\n")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            removed = fetch_usage._prune_stale_bws_dirs(now=now)
+        self.assertEqual(removed, 0)
+        self.assertTrue(os.path.isdir(outside),
+                        "cleanup fell back to the shared temp root")
+        message = stderr.getvalue().lower()
+        self.assertIn("refusing", message)
+        self.assertNotEqual(message.strip(), "")
 
 
 if __name__ == "__main__":
