@@ -13,6 +13,10 @@ no symlink at the path, verified descriptor.  See ``confined_path``.  The one
 deliberate exception is ``_fetch_collector``: it reads non-secret Omarchy usage
 records from a path built from a constant agent id, not from configuration.
 
+The Bitwarden helper is executed through ``/proc/self/fd/<N>`` after being
+opened and verified; without procfs it is not executed at all and the vault
+stays off rather than falling back to a pathname.
+
 Provider mapping (display -> vendor -> metric):
   OC OpenCode Go      % used (rolling 5h / weekly / monthly)
   OR OpenRouter       USD credits remaining
@@ -42,17 +46,18 @@ import math
 import os
 import re
 import select
+import shutil
 import ssl
 import stat
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
 
 try:
     import tomllib  # Python 3.11+
@@ -1639,38 +1644,96 @@ _UUID_RE = re.compile(
 def _valid_bitwarden_url(url: str) -> bool:
     """https, a real host, no userinfo, no whitespace/control characters.
 
-    Only this shape is exported as BWS_SERVER_URL: anything else (cleartext
-    http, an embedded credential, a newline that would break the env block)
-    could steer BWS_ACCESS_TOKEN to a chosen endpoint.
+    Only this shape is written into the private bws config and passed with
+    ``--server-url``: anything else (cleartext http, an embedded credential, a
+    newline that would break the config, a ``"`` that would escape the TOML
+    string, a non-numeric port) could steer BWS_ACCESS_TOKEN elsewhere.
     """
     if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
         return False
+    if '"' in url or "\\" in url:
+        # The URL is interpolated into a TOML basic string; refuse the
+        # characters that could escape it instead of trying to re-encode.
+        return False
     try:
         parts = urllib.parse.urlsplit(url)
+        parts.port  # property raises ValueError for a non-numeric port
     except ValueError:
+        return False
+    if parts.query or parts.fragment:
+        # A query/fragment on the server URL would be passed verbatim to
+        # --server-url and logged; only scheme://host/path is meaningful.
         return False
     return bool(parts.scheme == "https" and parts.hostname
                 and not parts.username and not parts.password)
 
 
-def _find_bws_binary() -> str | None:
-    """The Hermes-PM-pinned ``bws``, integrity-checked — no PATH fallback.
+def _bws_file_is_trusted(st: os.stat_result, uid: int) -> bool:
+    """A credential helper's executable: regular, single-linked, non-writable."""
+    return (stat.S_ISREG(st.st_mode)
+            and st.st_nlink == 1
+            and st.st_uid in (uid, 0)
+            and st.st_mode & 0o022 == 0)
 
-    The pinned copy lives under ``~/.hermes/tools/bws-<version>-*/bws``.  It
-    receives BWS_ACCESS_TOKEN (which unlocks every provider key in the
-    project), so it is held to the same integrity bar as a credential file:
-    the tools dir must be a trusted dir (ours, no group/other write, trusted
-    chain), the ``bws-*`` parent and the binary itself must not be symlinks,
-    and the binary must be a regular file owned by us with no group/other
-    write bits.  Anything else is skipped, and when no pinned copy qualifies
-    the lookup returns None: PATH is inherited from the session, and any
-    directory earlier in it could substitute a different ``bws`` — which
-    would then receive the token.  ``HERMES_HOME`` only widens the search
-    when it resolves strictly inside the home directory (same rule as
-    hermes_env_roots).
+
+def _bws_dir_is_trusted(st: os.stat_result, uid: int) -> bool:
+    """A directory on the helper's path: not writable by another account."""
+    return (stat.S_ISDIR(st.st_mode)
+            and st.st_uid in (uid, 0)
+            and st.st_mode & 0o022 == 0)
+
+
+def _bws_inside_trusted_tree(real: str, trusted_root: str) -> bool:
+    """The resolved helper must stay inside the trusted install tree."""
+    return _is_within(real, trusted_root)
+
+
+def _read_bws_pm_entry(tools_dir: str) -> str | None:
+    """The one install directory named by Hermes's PM facts file.
+
+    ``facts.json`` is read from an already-trusted tools directory and is held
+    to a small, single-file shape.  Its ``packages.bws.entry`` is one path
+    component, never a pattern: the caller turns it into exactly one candidate
+    path and verifies that path.  No glob, and no filename-pattern selection.
+    """
+    facts = os.path.join(tools_dir, "facts.json")
+    try:
+        if os.path.islink(facts):
+            return None
+        st = os.stat(facts)
+        # The tools dir is trusted, but state the file's own invariant too:
+        # regular, owned by us or root, not group/other-writable.
+        if (not stat.S_ISREG(st.st_mode) or st.st_size > 65536
+                or st.st_uid not in (os.getuid(), 0)
+                or st.st_mode & 0o022):
+            return None
+        with open(facts, "rb") as fh:
+            raw = fh.read(65537)
+    except OSError:
+        return None
+    if len(raw) > 65536:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    packages = data.get("packages") if isinstance(data, dict) else None
+    pkg = packages.get("bws") if isinstance(packages, dict) else None
+    entry = pkg.get("entry") if isinstance(pkg, dict) else None
+    if not isinstance(entry, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", entry):
+        # A path, a dot entry or a glob is not an install directory name.
+        return None
+    return entry
+
+
+def _bws_candidate_paths():
+    """Yield ``(candidate_path, trusted_root)`` for the one pinned install.
+
+    The install directory is named explicitly by Hermes's PM ``facts.json``
+    (``packages.bws.entry``); ``<tools>/bws`` is the only fallback.  Nothing is
+    selected by a filename glob and ``PATH`` is never consulted.
     """
     home = _home_dir()
-    uid = os.getuid()
     directories: list[str] = []
     hermes_home = os.environ.get("HERMES_HOME", "")
     if hermes_home and home:
@@ -1683,28 +1746,397 @@ def _find_bws_binary() -> str | None:
             pass
     if home:
         directories.append(os.path.join(os.path.realpath(home), ".hermes", "tools"))
-    for directory in directories:
+    for directory in dict.fromkeys(directories):
         trusted = _trusted_dir(directory)
         if trusted is None:
             continue
+        entry = _read_bws_pm_entry(trusted)
+        if entry:
+            yield os.path.join(trusted, entry, "bws"), trusted
+        yield os.path.join(trusted, "bws"), trusted
+
+
+def _open_bws_helper(real: str) -> int:
+    """Open the resolved helper read-only; test seam for a pre-open swap."""
+    # O_RDONLY (not O_PATH) keeps interpreter scripts executable through
+    # /proc/self/fd; CLOEXEC is cleared for exactly this fd by Popen(pass_fds=).
+    return os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+
+def _bws_chain_is_trusted(start: str, chain_root: str, uid: int) -> bool:
+    """Every directory from *start* up to *chain_root* is ours/root and closed."""
+    current = start
+    while True:
         try:
-            entries = sorted(Path(trusted).glob("bws-*/bws"))
+            st = os.stat(current)
+        except OSError:
+            return False
+        if not _bws_dir_is_trusted(st, uid):
+            return False
+        if current == chain_root:
+            return True
+        parent = os.path.dirname(current)
+        if parent == current:  # reached / without crossing the trusted root
+            return False
+        current = parent
+
+
+def _open_verified_bws() -> tuple[int, str] | None:
+    """Open and prove the helper, returning ``(fd, real_path)``.
+
+    The path is resolved and its directory chain checked once; the file is then
+    opened with ``O_NOFOLLOW`` and the descriptor's inode must be identical to
+    the one just checked (``samestat``), so a swap before the open is refused.
+    After the ``fstat`` the descriptor's own ``/proc/self/fd`` path is resolved
+    again and its containment, directory chain and owner/mode are re-proved:
+    ``O_NOFOLLOW`` protects only the final component, so this is what catches a
+    parent-directory symlink swapped in between resolution and open.  From that
+    point the *descriptor* is the thing verified and executed: a rename of the
+    path after the open cannot change what runs.  Returns ``None`` on any
+    refusal; the caller must keep the fd open until exec.
+    """
+    if not os.path.isdir("/proc/self/fd"):
+        # Exec-by-fd is the point; without procfs we fail closed.
+        return None
+    uid = os.getuid()
+    for candidate, trusted in _bws_candidate_paths():
+        try:
+            real = os.path.realpath(_expand_home(candidate))
+            root_real = os.path.realpath(trusted)
+        except (OSError, ValueError):
+            continue
+        if not _bws_inside_trusted_tree(real, root_real):
+            continue
+        try:
+            st = os.stat(real)
         except OSError:
             continue
-        for candidate in entries:
+        if not _bws_file_is_trusted(st, uid) or not os.access(real, os.X_OK):
+            continue
+        if (_is_within(real, root_real)
+                and not _bws_chain_is_trusted(os.path.dirname(real),
+                                              root_real, uid)):
+            continue
+        try:
+            fd = _open_bws_helper(real)
+        except OSError:
+            continue
+        try:
+            fd_st = os.fstat(fd)
+            if not os.path.samestat(st, fd_st):
+                raise OSError("helper changed between stat and open")
+            if not _bws_file_is_trusted(fd_st, uid) or not fd_st.st_mode & 0o111:
+                raise OSError("helper descriptor is not a trusted executable")
             try:
-                # No symlink at the binary or its bws-* parent: is_file()
-                # follows links, so check first.
-                if os.path.islink(candidate) or os.path.islink(candidate.parent):
-                    continue
-                st = os.stat(candidate)
-            except OSError:
-                continue
-            if (stat.S_ISREG(st.st_mode) and st.st_uid == uid
-                    and st.st_mode & 0o022 == 0
-                    and os.access(candidate, os.X_OK)):
-                return str(candidate)
+                fd_real = os.path.realpath(f"/proc/self/fd/{fd}")
+            except (OSError, ValueError):
+                raise OSError("cannot resolve the held helper descriptor")
+            if not _bws_inside_trusted_tree(fd_real, root_real):
+                raise OSError("helper descriptor resolves outside the trusted tree")
+            if (_is_within(fd_real, root_real)
+                    and not _bws_chain_is_trusted(os.path.dirname(fd_real),
+                                                  root_real, uid)):
+                raise OSError("helper descriptor directory chain is not trusted")
+        except OSError:
+            os.close(fd)
+            continue
+        return fd, real
     return None
+
+
+def _find_bws_binary() -> str | None:
+    """The verified helper's path, or ``None``.
+
+    Kept for path-level callers/tests; the fetch itself uses
+    ``_open_verified_bws`` and executes the held descriptor, not this string.
+    """
+    opened = _open_verified_bws()
+    if opened is None:
+        return None
+    fd, real = opened
+    os.close(fd)
+    return real
+
+
+DEFAULT_BWS_SERVER_URL = "https://vault.bitwarden.com"
+# bws's --server-url branch builds Profile::from_url() (state_opt_out: None) and
+# inherits state_opt_out only from a profile literally named "default"; the
+# --profile argument is not consulted there.
+_BWS_PROFILE_NAME = "default"
+_BWS_PROFILE_CAP = 65536
+
+
+def _same_bws_endpoint(left: str, right: str) -> bool:
+    """Compare two endpoints by scheme/host/port/path, ignoring a trailing /."""
+    try:
+        a = urllib.parse.urlsplit(left.strip())
+        b = urllib.parse.urlsplit(right.strip())
+        a_port = a.port
+        b_port = b.port
+    except ValueError:
+        return False
+    return ((a.scheme.lower(), (a.hostname or "").lower(), a_port,
+             a.path.rstrip("/"))
+            == (b.scheme.lower(), (b.hostname or "").lower(), b_port,
+                b.path.rstrip("/")))
+
+
+def _display_bws_endpoint(url: str) -> str:
+    """Log-safe endpoint: scheme://host[:port]/path, never query or fragment."""
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = parts.port
+    except ValueError:
+        return "<invalid endpoint>"
+    netloc = host + (f":{port}" if port is not None else "")
+    return f"{parts.scheme}://{netloc}{parts.path}"
+
+
+def _bws_config_path() -> str | None:
+    """The local bws profile bws itself would read without our override."""
+    override = os.environ.get("BWS_CONFIG_FILE", "").strip()
+    if override:
+        return _expand_home(override)
+    home = _home_dir()
+    if not home:
+        return None
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = _expand_home(xdg) if xdg and os.path.isabs(_expand_home(xdg)) \
+        else os.path.join(home, ".config")
+    return os.path.join(base, "bws", "config")
+
+
+def _read_bws_profiles(path: str) -> dict[str, dict[str, str]]:
+    """Flat ``[profiles.<name>]`` scalars from a bws config file.
+
+    Only the endpoint keys matter here; the file is never executed and our
+    child never reads it (a private config is passed with ``--config-file``).
+    """
+    try:
+        if os.path.islink(path):
+            return {}
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _BWS_PROFILE_CAP:
+            return {}
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read(_BWS_PROFILE_CAP + 1)
+    except OSError:
+        return {}
+    if len(text) > _BWS_PROFILE_CAP:
+        return {}
+    profiles: dict[str, dict[str, str]] = {}
+    current: str | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if stripped.startswith("[profiles.") and stripped.endswith("]"):
+            current = stripped[len("[profiles."):-1].strip().strip("\"'")
+            profiles[current] = {}
+            continue
+        if stripped.startswith("["):
+            current = None
+            continue
+        if current is not None and "=" in stripped:
+            key, _, value = stripped.partition("=")
+            value = value.strip()
+            if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+                value = value[1:-1]
+            profiles[current][key.strip()] = value
+    return profiles
+
+
+def _bws_local_profile_mismatch(server_url: str) -> str | None:
+    """Describe a local bws profile endpoint that disagrees with *server_url*.
+
+    The child gets ``--server-url`` plus a private ``--config-file``, so bws
+    never reads the local profile on this invocation: that is what makes the
+    endpoint effective.  This check is only a fail-closed signal against two
+    sources of truth; it compares ``server_base`` when present (bws's
+    ``Profile::api_url()`` would prefer a separate ``server_api``, which is
+    compared only when no base is set).
+    """
+    path = _bws_config_path()
+    if not path or not os.path.exists(path):
+        return None
+    profiles = _read_bws_profiles(path)
+    active = os.environ.get("BWS_PROFILE", "").strip()
+    names = [active] if active else list(profiles)
+    for name in names:
+        values = profiles.get(name)
+        if values is None:
+            continue
+        base = (values.get("server_base") or "").strip()
+        if base:
+            if not _same_bws_endpoint(base, server_url):
+                return f"profile {name!r} server_base is {_display_bws_endpoint(base)!r}"
+            continue
+        for key in ("server_api", "server_identity"):
+            value = (values.get(key) or "").strip()
+            if value and not _same_bws_endpoint(value, server_url):
+                return f"profile {name!r} {key} is {_display_bws_endpoint(value)!r}"
+    return None
+
+
+def _bws_state_opt_out_line() -> str:
+    """Belt-and-braces only: HOME/XDG_STATE_HOME isolation is the mechanism."""
+    return 'state_opt_out = "true"\n'
+
+
+def _bws_profile_config_text(server_url: str) -> str:
+    """Private config for exactly one bws invocation."""
+    return (f"[profiles.{_BWS_PROFILE_NAME}]\n"
+            + _bws_state_opt_out_line()
+            + f'server_base = "{server_url}"\n')
+
+
+def _write_bws_config(directory: str, server_url: str) -> str:
+    """Write the private config 0600 with O_EXCL/O_NOFOLLOW; never reuse a file."""
+    path = os.path.join(directory, "config")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, _bws_profile_config_text(server_url).encode("utf-8"))
+    finally:
+        os.close(fd)
+    return path
+
+
+
+def _fetch_bws_secrets(fd: int, token: str, project: str,
+                       server_url: str) -> list | None:
+    """Run exactly one ``bws secret list`` from the held descriptor and return it.
+
+    ``fd`` is the verified helper returned by ``_open_verified_bws``; argv[0] is
+    ``/proc/self/fd/<fd>`` and the descriptor is passed with ``pass_fds``, so the
+    object that runs is the one that was fstat'ed, not a path that could be
+    renamed.  The fd is closed here after the child exits.
+
+    One invocation, one explicit endpoint (``--server-url``), and one private
+    config file.  bws's ``--server-url`` branch takes ``state_opt_out`` only
+    from a profile literally named ``default``, which is why the private config
+    uses that name.  ``HOME``/``XDG_CONFIG_HOME``/``XDG_STATE_HOME`` are pointed
+    at a private temporary directory: that isolation is what keeps session state
+    out of the user's profile; the config flag is belt-and-braces.  The token
+    travels only in the child environment, so the child (and anything it spawns)
+    receives it; it is never placed in argv or on stdin.  Returns the decoded
+    list or ``None`` on any failure.
+    """
+    tmpdir: str | None = None
+    try:
+        tmpdir = tempfile.mkdtemp(prefix="ai-subs-bws-")
+        os.chmod(tmpdir, 0o700)
+        config_path = _write_bws_config(tmpdir, server_url)
+        child_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": tmpdir,
+            "XDG_CONFIG_HOME": os.path.join(tmpdir, ".config"),
+            "XDG_STATE_HOME": os.path.join(tmpdir, ".local", "state"),
+            "BWS_CONFIG_FILE": config_path,
+            "BWS_PROFILE": _BWS_PROFILE_NAME,
+            "BWS_ACCESS_TOKEN": token,
+        }
+        try:
+            proc = subprocess.Popen(
+                [f"/proc/self/fd/{fd}", "--config-file", config_path,
+                 "--profile", _BWS_PROFILE_NAME,
+                 "--server-url", server_url,
+                 "secret", "list", "--output", "json", "--", project],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=child_env, pass_fds=(fd,))
+        except OSError as exc:
+            print(f"hermes-usage: bitwarden fetch failed: {exc}", file=sys.stderr)
+            return None
+        # Bounded on BOTH axes: a byte cap (capture_output would buffer whatever
+        # the endpoint streams) and a wall-clock deadline (a hung child would stall
+        # the whole widget refresh). Either breach degrades to "no key".
+        deadline = time.monotonic() + 25.0
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("bws timed out")
+                ready, _, _ = select.select([proc.stdout], [], [], min(remaining, 1.0))
+                if not ready:
+                    continue
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_CREDENTIAL_BYTES:
+                    raise ValueError("bws output exceeds cap")
+                chunks.append(chunk)
+        except (OSError, ValueError, TimeoutError) as exc:
+            proc.kill()
+            with contextlib.suppress(OSError):
+                proc.wait(timeout=5)
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+            print(f"hermes-usage: bitwarden fetch failed: {exc}", file=sys.stderr)
+            return None
+        with contextlib.suppress(OSError):
+            proc.stdout.close()
+        try:
+            returncode = proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            # bws produced its output and then lingered: kill and degrade. Without
+            # this the exception escapes main() and the WHOLE fetch dies with a
+            # traceback (no document for the panel), leaving the child running.
+            proc.kill()
+            with contextlib.suppress(OSError):
+                proc.wait(timeout=5)
+            print("hermes-usage: bws did not exit after output — killed",
+                  file=sys.stderr)
+            return None
+        if returncode != 0:
+            print("hermes-usage: bws exited non-zero", file=sys.stderr)
+            return None
+        try:
+            secrets = json.loads(b"".join(chunks).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, TypeError):
+            print("hermes-usage: bws returned non-JSON output", file=sys.stderr)
+            return None
+        return secrets if isinstance(secrets, list) else None
+    finally:
+        if tmpdir is not None:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _prune_stale_bws_dirs(now: float | None = None,
+                          max_age: float = 3600.0) -> int:
+    """Remove old private bws temp dirs left behind by a killed fetch (SIGKILL)."""
+    root = tempfile.gettempdir()
+    uid = os.getuid()
+    current = time.time() if now is None else now
+    removed = 0
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.startswith("ai-subs-bws-"):
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+                continue
+            if st.st_mode & 0o077:  # not our 0700 private dir
+                continue
+            if current - st.st_mtime < max_age:
+                continue
+            shutil.rmtree(entry.path, ignore_errors=True)
+            removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def load_bitwarden_provider_keys(env_dir: str, wanted: set[str]) -> bool:
@@ -1719,6 +2151,12 @@ def load_bitwarden_provider_keys(env_dir: str, wanted: set[str]) -> bool:
     path prints one line to stderr and leaves the provider list untouched: a
     user with Bitwarden disabled pays no network cost and sees the same
     ``no-key`` behaviour as before.
+
+    The vault token is handed only to a helper descriptor opened and verified by
+    ``_open_verified_bws`` (and executed through that descriptor); the endpoint
+    is always the validated one passed explicitly to that one invocation.  The
+    private HOME/XDG state isolation, not the config flag alone, keeps bws
+    session state out of the user's profile.
     """
     missing = {name for name in wanted if name and name not in os.environ}
     if not missing:
@@ -1745,81 +2183,38 @@ def load_bitwarden_provider_keys(env_dir: str, wanted: set[str]) -> bool:
         print("hermes-usage: secrets.bitwarden.project_id is not a UUID — "
               "ignoring the vault", file=sys.stderr)
         return False
-    binary = _find_bws_binary()
-    if not binary:
-        print("hermes-usage: bws binary not found — provider keys stay missing",
-              file=sys.stderr)
-        return False
-    # Minimal child environment: PATH/HOME for bws itself plus the one token
-    # it authenticates with — never dict(os.environ), which would hand every
-    # other credential in the session to a child that needs exactly one.
-    server_url = (cfg.get("server_url") or "").strip()
-    if server_url and not _valid_bitwarden_url(server_url):
+    server_url = (cfg.get("server_url") or "").strip() or DEFAULT_BWS_SERVER_URL
+    if not _valid_bitwarden_url(server_url):
+        # Fail closed: an unchecked endpoint would receive the token. No
+        # fallback to the default once the user explicitly configured one.
         print("hermes-usage: secrets.bitwarden.server_url must be an https URL "
-              "without embedded credentials — ignoring it", file=sys.stderr)
-        server_url = ""
-    child_env = {"PATH": os.environ.get("PATH", ""),
-                 "HOME": os.environ.get("HOME", ""),
-                 "BWS_ACCESS_TOKEN": token}
-    if server_url:
-        child_env["BWS_SERVER_URL"] = server_url
-    try:
-        proc = subprocess.Popen([binary, "secret", "list", project],
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                env=child_env)
-    except OSError as exc:
-        print(f"hermes-usage: bitwarden fetch failed: {exc}", file=sys.stderr)
+              "without credentials, query, fragment or an invalid port — "
+              "refusing the vault", file=sys.stderr)
         return False
-    # Bounded on BOTH axes: a byte cap (capture_output would buffer whatever
-    # the endpoint streams) and a wall-clock deadline (a hung child would stall
-    # the whole widget refresh). Either breach degrades to "no key".
-    deadline = time.monotonic() + 25.0
-    chunks: list[bytes] = []
-    total = 0
-    try:
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("bws timed out")
-            ready, _, _ = select.select([proc.stdout], [], [], min(remaining, 1.0))
-            if not ready:
-                continue
-            chunk = os.read(proc.stdout.fileno(), 65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_CREDENTIAL_BYTES:
-                raise ValueError("bws output exceeds cap")
-            chunks.append(chunk)
-    except (OSError, ValueError, TimeoutError) as exc:
-        proc.kill()
-        with contextlib.suppress(OSError):
-            proc.wait(timeout=5)
-        with contextlib.suppress(OSError):
-            proc.stdout.close()
-        print(f"hermes-usage: bitwarden fetch failed: {exc}", file=sys.stderr)
-        return False
-    with contextlib.suppress(OSError):
-        proc.stdout.close()
-    try:
-        returncode = proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        # bws produced its output and then lingered: kill and degrade. Without
-        # this the exception escapes main() and the WHOLE fetch dies with a
-        # traceback (no document for the panel), leaving the child running.
-        proc.kill()
-        with contextlib.suppress(OSError):
-            proc.wait(timeout=5)
-        print("hermes-usage: bws did not exit after output — killed",
+    mismatch = _bws_local_profile_mismatch(server_url)
+    if mismatch:
+        # bws reads a local profile unless told otherwise; our child is told
+        # otherwise, but two different endpoints still mean fail closed.
+        print(f"hermes-usage: local bws {mismatch} but this fetch pins "
+              f"{_display_bws_endpoint(server_url)!r} — refusing the vault",
               file=sys.stderr)
         return False
-    if returncode != 0:
-        print("hermes-usage: bws exited non-zero", file=sys.stderr)
+    opened = _open_verified_bws()
+    if opened is None:
+        print("hermes-usage: bws binary not found or refused: it must be a "
+              "single-link regular executable owned by you or root, not "
+              "group/other-writable, inside the trusted tools tree — provider "
+              "keys stay missing", file=sys.stderr)
         return False
+    fd, _ = opened
+    secrets = None
     try:
-        secrets = json.loads(b"".join(chunks).decode("utf-8"))
-    except (ValueError, UnicodeDecodeError, TypeError):
-        print("hermes-usage: bws returned non-JSON output", file=sys.stderr)
+        secrets = _fetch_bws_secrets(fd, token, project, server_url)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        print(f"hermes-usage: bitwarden fetch failed: {exc}", file=sys.stderr)
+    if secrets is None:
         return False
     applied = 0
     for entry in secrets if isinstance(secrets, list) else []:
@@ -1859,6 +2254,8 @@ def main() -> None:
                              "lists with no network call.")
     args = parser.parse_args()
 
+    # A SIGKILLed previous refresh can leave its private bws temp dir behind.
+    _prune_stale_bws_dirs()
     load_hermes_dotenv(args.env)
     # Provider keys may live in Bitwarden Secrets Manager instead of the .env
     # file (Hermes itself fetches them from there at startup).  No-op for
