@@ -44,6 +44,10 @@ GUARDS = (
      "TestPinnedEndpoint.test_local_profile_endpoint_mismatch_aborts"),
     ("persistence off", "_bws_state_opt_out_line", '""',
      "TestNoSessionPersistence.test_session_persistence_disabled"),
+    ("private temp parent", "_bws_private_root", "None",
+     "TestTempDirHygiene.test_shared_temp_root_directory_is_not_touched"),
+    ("live run lock", "_bws_run_is_locked", "False",
+     "TestTempDirHygiene.test_live_lock_is_not_removed"),
 )
 
 
