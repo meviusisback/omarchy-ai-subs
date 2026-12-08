@@ -21,11 +21,19 @@ Panel {
   implicitWidth: root.barShowsData ? Math.max(dataButton.implicitWidth, Style.space(120)) : button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  // Two inks, one per surface. The bar slot draws with the shell's
+  // contrast-aware bar colour, `barForeground` from the base Panel type
+  // (Ui/Panel.qml) — the same one every stock widget uses (Ui/WidgetButton.qml:
+  // foreground: bar ? bar.barForeground : Color.foreground), so the glyph
+  // never lands light-on-light on a pale bar. The panel keeps the theme
+  // foreground: its text sits on our own surface, not on the bar.
+  readonly property color foreground: Commons.Color.foreground
   readonly property color dim: Qt.darker(foreground, 1.55)
+  readonly property color barDim: Qt.darker(barForeground, 1.55)
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property color track: Style.selectedFillFor(foreground, Commons.Color.accent)
+  readonly property color barTrack: Style.selectedFillFor(barForeground, Commons.Color.accent)
 
   property var providers: []
   property var cnHolidays: []
@@ -183,13 +191,17 @@ Panel {
   }
 
   // Usage tone mirrors upstream usage-stats thresholds: urgent past 90%,
-  // accent past 70%, plain foreground below, dim when there is no data.
-  function usageTone(ratio) {
-    if (!(ratio >= 0)) return root.dim
+  // accent past 70%, the surface's own ink below, dim when there is no data.
+  // The ink is the caller's: the panel passes the theme foreground, the bar
+  // slot passes barForeground, so a tone always reads on what it is drawn on.
+  function toneFor(ratio, ink, dimInk) {
+    if (!(ratio >= 0)) return dimInk
     if (ratio >= 0.9) return root.urgent
     if (ratio >= 0.7) return Commons.Color.accent
-    return root.foreground
+    return ink
   }
+  function usageTone(ratio) { return root.toneFor(ratio, root.foreground, root.dim) }
+  function barUsageTone(ratio) { return root.toneFor(ratio, root.barForeground, root.barDim) }
 
   function refresh() {
     if (!fetchProc.running) fetchProc.running = true
@@ -297,7 +309,8 @@ Panel {
     readonly property bool hasWindows: !!sub && (sub.windows || []).length > 0
     readonly property string chipText: root.compactSubText(sub)
     readonly property bool failed: root.errorText !== "" && root.errorText.indexOf("fetch-failed") === 0
-    readonly property color chipColor: failed ? root.urgent : root.foreground
+    readonly property bool hasLogo: !!sub && sub.logo !== ""
+    readonly property color chipColor: failed ? root.urgent : root.barForeground
     // Symmetric side padding: content starts at sidePadding from the left edge
     // and implicitWidth reserves the same on the right (was: 0 left, 17sp right).
     readonly property real sidePadding: Style.space(6)
@@ -311,12 +324,19 @@ Panel {
       else root.toggle()
     }
 
-    implicitWidth: (chipLogo.visible ? chipLogo.width + Style.space(6) : 0)
+    implicitWidth: (dataButton.hasLogo ? chipLogo.width + Style.space(6) : 0)
       + (dataButton.hasWindows ? chipWindowsRow.implicitWidth : chipLabel.implicitWidth)
       + (root.dsPeakEnabled ? chipDsLabel.implicitWidth + chipPeakDot.width + Style.space(9) : 0)
       + dataButton.sidePadding * 2
     implicitHeight: Math.max(chipLogo.height, dataButton.hasWindows ? chipWindowsRow.implicitHeight : chipLabel.implicitHeight)
 
+    // The bar mark is drawn in the bar's own ink, not the vendor's: the
+    // bundled SVGs carry baked colours (anthropic and opencode are white,
+    // commandcode black), so on a pale bar the mark vanished. The image stays
+    // as a hidden layer feeding only the tinted rectangle below, the way the
+    // shell paints symbolic tray icons (bar widget Tray.qml: "paint the
+    // foreground through the icon's alpha"). The SVG files are untouched, and
+    // the panel's badge keeps the untinted vendor logo.
     Image {
       id: chipLogo
       anchors.left: parent.left
@@ -324,19 +344,35 @@ Panel {
       anchors.verticalCenter: parent.verticalCenter
       width: Style.font.body * 1.15
       height: width
-      visible: !!dataButton.sub && dataButton.sub.logo !== ""
-      source: visible ? Qt.resolvedUrl("assets/icons/" + dataButton.sub.logo + ".svg") : ""
+      // Hidden but layered: this item is the mask source, never drawn itself.
+      visible: false
+      layer.enabled: dataButton.hasLogo
+      source: dataButton.hasLogo ? Qt.resolvedUrl("assets/icons/" + dataButton.sub.logo + ".svg") : ""
       sourceSize.width: width * 2
       sourceSize.height: height * 2
       fillMode: Image.PreserveAspectFit
       mipmap: true
     }
 
+    Rectangle {
+      id: chipLogoInk
+      anchors.fill: chipLogo
+      color: root.barForeground
+      visible: dataButton.hasLogo
+      layer.enabled: visible
+      layer.effect: MultiEffect {
+        maskEnabled: true
+        maskSource: chipLogo
+        maskThresholdMin: 0.5
+        maskSpreadAtMin: 1.0
+      }
+    }
+
     // Graphical progress bar view for windowed subscriptions (OpenCode, Command Code, etc.)
     Row {
       id: chipWindowsRow
-      anchors.left: chipLogo.visible ? chipLogo.right : parent.left
-      anchors.leftMargin: chipLogo.visible ? Style.space(6) : dataButton.sidePadding
+      anchors.left: dataButton.hasLogo ? chipLogo.right : parent.left
+      anchors.leftMargin: dataButton.hasLogo ? Style.space(6) : dataButton.sidePadding
       anchors.verticalCenter: parent.verticalCenter
       visible: dataButton.hasWindows
       spacing: Style.space(6)
@@ -357,7 +393,7 @@ Panel {
             anchors.verticalCenter: parent.verticalCenter
             text: "·"
             textFormat: Text.PlainText
-            color: root.dim
+            color: root.barDim
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
           }
@@ -367,7 +403,7 @@ Panel {
             anchors.verticalCenter: parent.verticalCenter
             text: winItem.modelData ? winItem.modelData.label : "?"
             textFormat: Text.PlainText
-            color: root.dim
+            color: root.barDim
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
           }
@@ -396,7 +432,7 @@ Panel {
             Rectangle {
               anchors.fill: parent
               radius: height / 2
-              color: root.track
+              color: root.barTrack
             }
 
             Rectangle {
@@ -405,7 +441,7 @@ Panel {
               height: parent.height
               width: Math.round(parent.width * parent.ratio)
               radius: height / 2
-              color: root.usageTone(parent.ratio)
+              color: root.barUsageTone(parent.ratio)
             }
           }
 
@@ -418,7 +454,7 @@ Panel {
             anchors.verticalCenter: parent.verticalCenter
             text: "(" + resetStr + ")"
             textFormat: Text.PlainText
-            color: root.dim
+            color: root.barDim
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
           }
@@ -429,8 +465,8 @@ Panel {
     // Fallback single-label view for balance-only subs or errors
     Text {
       id: chipLabel
-      anchors.left: chipLogo.visible ? chipLogo.right : parent.left
-      anchors.leftMargin: chipLogo.visible ? Style.space(6) : dataButton.sidePadding
+      anchors.left: dataButton.hasLogo ? chipLogo.right : parent.left
+      anchors.leftMargin: dataButton.hasLogo ? Style.space(6) : dataButton.sidePadding
       anchors.verticalCenter: parent.verticalCenter
       visible: !dataButton.hasWindows
       text: dataButton.chipText
@@ -450,7 +486,7 @@ Panel {
       visible: root.dsPeakEnabled
       text: "DS"
       textFormat: Text.PlainText
-      color: root.dim
+      color: root.barDim
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
     }
