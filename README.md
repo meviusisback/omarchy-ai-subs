@@ -90,7 +90,7 @@ Settings (panel dropdowns or the shell's `setBarWidget` IPC), with defaults:
 | `hermesEnvFile` | `~/.hermes/.env` | `KEY=value` lines |
 | `barDisplay` | `Data` | `Icon`, `Data` |
 | `dsPeakClock` | `false` | `true` / `false` |
-| `defaultSub` | `opencode` | `opencode`, `openrouter`, `claude`, `codex`, `deepseek`, `kimi`, `novita`, `zai`, `alibaba`, `arcee`, `commandcode`, `copilot`, `cursor` |
+| `defaultSub` | `opencode` | `opencode`, `openrouter`, `deftrouter`, `claude`, `codex`, `deepseek`, `kimi`, `novita`, `zai`, `alibaba`, `arcee`, `commandcode`, `copilot`, `cursor` |
 
 Provider → credential mapping (the `hermesEnvFile` keys are loaded into the environment first and override same-named exported variables, then Bitwarden fills what is still missing when enabled, then the provider's own file is used when no key is set):
 
@@ -98,6 +98,7 @@ Provider → credential mapping (the `hermesEnvFile` keys are loaded into the en
 |---|---|---|
 | opencode | `OPENCODE_GO_API_KEY`, `OPENCODE_ZEN_API_KEY` | — |
 | openrouter | `OPENROUTER_API_KEY` | — |
+| deftrouter | `DEFTROUTER_API_KEY` | [Spendable Credits](https://deftrouter.com/help) after pending reservations and key limits. A private wallet shows `Private`. |
 | claude | — (local session data, no key) | `~/.local/state/omarchy/agents/usage/claude.json` (the same collector record the built-in Agents widget uses) |
 | codex | — (local session data, no key) | `~/.local/state/omarchy/agents/usage/codex.json` |
 | deepseek | `DEEPSEEK_API_KEY` | `~/.deepseek/config.toml` |

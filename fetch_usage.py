@@ -20,6 +20,7 @@ stays off rather than falling back to a pathname.
 Provider mapping (display -> vendor -> metric):
   OC OpenCode Go      % used (rolling 5h / weekly / monthly)
   OR OpenRouter       USD credits remaining
+  DT Deftrouter       spendable Credits after reservations and key caps
   CC Command Code     % used (rolling 5h / weekly / monthly) + USD balance remaining
   CL Claude Code      collector-backed
   CX Codex            collector-backed
@@ -69,6 +70,7 @@ except ImportError:
 # Endpoints + transport
 # --------------------------------------------------------------------------- #
 USAGE_API_URL = "https://opencode.ai/zen/go/v1/usage"
+DEFTROUTER_BALANCE_URL = "https://api.deftrouter.com/v1/balance"
 OPENROUTER_CREDITS_URL = "https://openrouter.ai/api/v1/credits"
 DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
 KIMI_BALANCE_URL = "https://api.moonshot.cn/v1/users/me/balance"
@@ -1030,6 +1032,24 @@ def _fetch_openrouter(api_key: str):
         "detail": f"${remaining:,.2f} left of ${total:,.2f} ({pct_used:.0f}% used)",
     }
 
+def _fetch_deftrouter(api_key: str):
+    """The key allowance alone cannot tell us how much the wallet can spend."""
+    body = _request_json(DEFTROUTER_BALANCE_URL, api_key)
+    if not isinstance(body, dict) or body.get("object") != "balance" or "available_credits" not in body:
+        return {"error": "unexpected-response"}
+    available = body["available_credits"]
+    if available is None:
+        return {"kind": "balance", "label": "Private", "value": None, "ratio": None,
+                "detail": "Wallet balance hidden for this key"}
+    if type(available) not in (int, float) or available < 0 or not math.isfinite(available):
+        return {"error": "unexpected-response"}
+    amount = f"{available:,.5f}".rstrip("0").rstrip(".")
+    if available > 0 and amount == "0":
+        amount = "<0.00001"
+    return {"kind": "balance", "label": f"{amount} Cr", "value": available, "ratio": None,
+            "detail": f"{amount} Credits available to this key"}
+
+
 def _fetch_deepseek(api_key: str):
     body = _request_json(DEEPSEEK_BALANCE_URL, api_key)
     infos = body.get("balance_infos") if isinstance(body, dict) else None
@@ -1486,6 +1506,7 @@ def _fetch_cursor(token: SentinelToken):
 PROVIDER_SPECS = [
     {"id": "opencode", "name": "OpenCode Go", "display": "OC", "logo": "opencode", "key_envs": ["OPENCODE_GO_API_KEY", "OPENCODE_ZEN_API_KEY"], "fetch": _fetch_opencode},
     {"id": "openrouter", "name": "OpenRouter", "display": "OR", "logo": "openrouter", "key_envs": ["OPENROUTER_API_KEY"], "fetch": _fetch_openrouter},
+    {"id": "deftrouter", "name": "Deftrouter", "display": "DT", "logo": "", "key_envs": ["DEFTROUTER_API_KEY"], "fetch": _fetch_deftrouter},
     {"id": "claude", "name": "Claude Code", "display": "CL", "logo": "claude", "local": True, "fetch": _fetch_claude},
     {"id": "codex", "name": "Codex", "display": "CX", "logo": "openai", "local": True, "fetch": _fetch_codex},
     {"id": "deepseek", "name": "DeepSeek", "display": "DS", "logo": "deepseek", "key_envs": ["DEEPSEEK_API_KEY"], "native_toml": {"file": "~/.deepseek/config.toml", "path": ["api_key"]}, "fetch": _fetch_deepseek},
