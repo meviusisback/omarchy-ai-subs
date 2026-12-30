@@ -43,6 +43,8 @@ class ConfinementTestCase(unittest.TestCase):
 
     def setUp(self):
         self._env_snapshot = dict(os.environ)
+        self._keys_snapshot = dict(fetch_usage._LOADED_KEYS)
+        fetch_usage._LOADED_KEYS.clear()
         self.base = tempfile.mkdtemp()
         self.root = os.path.join(self.base, "hermes")
         os.mkdir(self.root, 0o700)
@@ -53,6 +55,8 @@ class ConfinementTestCase(unittest.TestCase):
     def tearDown(self):
         os.environ.clear()
         os.environ.update(self._env_snapshot)
+        fetch_usage._LOADED_KEYS.clear()
+        fetch_usage._LOADED_KEYS.update(self._keys_snapshot)
         for dirpath, dirnames, filenames in os.walk(self.base, topdown=False):
             for name in filenames:
                 try:
@@ -88,7 +92,9 @@ class TestDotenvAcceptance(ConfinementTestCase):
     def test_reads_private_env_file_inside_root(self):
         path = self.write_file(".env", "OPENROUTER_API_KEY=sk-test\n")
         self.assertTrue(self.load(path))
-        self.assertEqual(os.environ.get("OPENROUTER_API_KEY"), "sk-test")
+        self.assertEqual(fetch_usage._read_key("OPENROUTER_API_KEY"), "sk-test")
+        # Loaded keys live in the private table, never the process environment.
+        self.assertNotIn("OPENROUTER_API_KEY", os.environ)
 
     def test_parses_dotenv_idioms(self):
         path = self.write_file(
@@ -99,14 +105,14 @@ class TestDotenvAcceptance(ConfinementTestCase):
             "ZAI_API_KEY=bare # trailing comment\n"
         )
         self.assertTrue(self.load(path))
-        self.assertEqual(os.environ["DEEPSEEK_API_KEY"], "abc123")
-        self.assertEqual(os.environ["KIMI_API_KEY"], "quoted # not a comment")
-        self.assertEqual(os.environ["ZAI_API_KEY"], "bare")
+        self.assertEqual(fetch_usage._read_key("DEEPSEEK_API_KEY"), "abc123")
+        self.assertEqual(fetch_usage._read_key("KIMI_API_KEY"), "quoted # not a comment")
+        self.assertEqual(fetch_usage._read_key("ZAI_API_KEY"), "bare")
 
     def test_accepts_profile_subdirectory(self):
         path = self.write_file(os.path.join("profiles", "work", ".env"), "NOVITA_API_KEY=n1\n")
         self.assertTrue(self.load(path))
-        self.assertEqual(os.environ.get("NOVITA_API_KEY"), "n1")
+        self.assertEqual(fetch_usage._read_key("NOVITA_API_KEY"), "n1")
 
     def test_accepts_symlinked_root_directory(self):
         # A dotfiles-style symlinked root is resolved, not rejected.
@@ -115,7 +121,7 @@ class TestDotenvAcceptance(ConfinementTestCase):
         path = self.write_file(".env", "ARCEE_API_KEY=a1\n")
         self.assertTrue(fetch_usage.load_hermes_dotenv(
             path, roots=[link], trust_root=self.trust_root, ancestor_uids=self.ancestors))
-        self.assertEqual(os.environ.get("ARCEE_API_KEY"), "a1")
+        self.assertEqual(fetch_usage._read_key("ARCEE_API_KEY"), "a1")
 
     def test_ignores_process_control_variables(self):
         path = self.write_file(
@@ -128,7 +134,7 @@ class TestDotenvAcceptance(ConfinementTestCase):
         )
         before = os.environ.get("PATH")
         self.assertTrue(self.load(path))
-        self.assertEqual(os.environ.get("OPENROUTER_API_KEY"), "keep-me")
+        self.assertEqual(fetch_usage._read_key("OPENROUTER_API_KEY"), "keep-me")
         self.assertEqual(os.environ.get("PATH"), before)
         self.assertNotIn("LD_PRELOAD", os.environ)
         self.assertNotEqual(os.environ.get("HOME"), "/tmp/evil")
@@ -151,14 +157,15 @@ class TestDotenvAcceptance(ConfinementTestCase):
         for name in names:
             with self.subTest(name=name):
                 self.assertEqual(os.environ.get(name), before[name])
-        self.assertEqual(os.environ.get("OPENROUTER_API_KEY"), "keep-me")
+        self.assertEqual(fetch_usage._read_key("OPENROUTER_API_KEY"), "keep-me")
 
     def test_ignores_malformed_variable_names(self):
         path = self.write_file(".env", "BAD NAME=x\n1LEADING=x\nOPENROUTER_API_KEY=ok\n")
         self.assertTrue(self.load(path))
         self.assertNotIn("BAD NAME", os.environ)
         self.assertNotIn("1LEADING", os.environ)
-        self.assertEqual(os.environ.get("OPENROUTER_API_KEY"), "ok")
+        self.assertNotIn("BAD NAME", fetch_usage._LOADED_KEYS)
+        self.assertEqual(fetch_usage._read_key("OPENROUTER_API_KEY"), "ok")
 
 
 class TestDotenvRefusals(ConfinementTestCase):
@@ -166,6 +173,7 @@ class TestDotenvRefusals(ConfinementTestCase):
         os.environ.pop("OPENROUTER_API_KEY", None)
         self.assertFalse(self.load(path, **kwargs))
         self.assertIsNone(os.environ.get("OPENROUTER_API_KEY"))
+        self.assertIsNone(fetch_usage._read_key("OPENROUTER_API_KEY"))
 
     def test_refuses_path_outside_root(self):
         outside = os.path.join(self.base, "elsewhere", ".env")
@@ -369,6 +377,7 @@ class TestPathEdgeCases(ConfinementTestCase):
         os.environ.pop("OPENROUTER_API_KEY", None)
         self.assertFalse(self.load(path, **kwargs))
         self.assertIsNone(os.environ.get("OPENROUTER_API_KEY"))
+        self.assertIsNone(fetch_usage._read_key("OPENROUTER_API_KEY"))
 
     def test_refuses_path_with_nul_byte(self):
         self.assert_refused(os.path.join(self.root, "a\x00b"))
@@ -410,13 +419,13 @@ class TestPathEdgeCases(ConfinementTestCase):
                                "OPENROUTER_API_KEY=a\x00b\nNOVITA_API_KEY=ok\n")
         self.assertTrue(self.load(path))
         self.assertIsNone(os.environ.get("OPENROUTER_API_KEY"))
-        self.assertEqual(os.environ.get("NOVITA_API_KEY"), "ok")
+        self.assertEqual(fetch_usage._read_key("NOVITA_API_KEY"), "ok")
 
     def test_format_feed_does_not_split_assignments(self):
         # str.splitlines() splits on \x0b/\x85 — one line must stay one line.
         path = self.write_file(".env", "NOVITA_API_KEY=one\x0bARCEE_API_KEY=injected\n")
         self.assertTrue(self.load(path))
-        self.assertEqual(os.environ.get("NOVITA_API_KEY"), "one\x0bARCEE_API_KEY=injected")
+        self.assertEqual(fetch_usage._read_key("NOVITA_API_KEY"), "one\x0bARCEE_API_KEY=injected")
         self.assertIsNone(os.environ.get("ARCEE_API_KEY"))
 
 
@@ -545,6 +554,8 @@ class TestProductionTrustDefaults(unittest.TestCase):
 
     def setUp(self):
         self._env_snapshot = dict(os.environ)
+        self._keys_snapshot = dict(fetch_usage._LOADED_KEYS)
+        fetch_usage._LOADED_KEYS.clear()
         # Each test gets a clean fixture tree: a leftover credential file from a
         # previous test would satisfy the fallbacks these tests assert on.
         shutil.rmtree(self.base, ignore_errors=True)
@@ -557,6 +568,8 @@ class TestProductionTrustDefaults(unittest.TestCase):
     def tearDown(self):
         os.environ.clear()
         os.environ.update(self._env_snapshot)
+        fetch_usage._LOADED_KEYS.clear()
+        fetch_usage._LOADED_KEYS.update(self._keys_snapshot)
 
     def write(self, relpath, content, mode=0o600):
         path = os.path.join(self.base, relpath)
@@ -824,8 +837,9 @@ class TestProductionTrustDefaults(unittest.TestCase):
         data = json.loads(payload)
         self.assertEqual(len(data["providers"]), 14)
         self.assertEqual(data["providers"][1]["id"], "openrouter")
-        # The loader really ran (the key reached the process) …
-        self.assertEqual(os.environ.get("OPENROUTER_API_KEY"), key)
+        # The loader really ran (the key reached the private table) …
+        self.assertEqual(fetch_usage._read_key("OPENROUTER_API_KEY"), key)
+        self.assertNotIn("OPENROUTER_API_KEY", os.environ)
         self.assertTrue(data["providers"][1]["configured"])
         # … and no key material reaches the payload the panel parses.
         self.assertNotIn(key, payload)
