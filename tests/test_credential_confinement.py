@@ -352,7 +352,7 @@ class TestEnvRoots(ConfinementTestCase):
 class TestProviderSpecsUntouched(ConfinementTestCase):
     def test_provider_count_and_shape(self):
         specs = fetch_usage.PROVIDER_SPECS
-        self.assertEqual(len(specs), 13)
+        self.assertEqual(len(specs), 14)
         ids = [spec["id"] for spec in specs]
         self.assertEqual(len(ids), len(set(ids)))
         for spec in specs:
@@ -822,7 +822,7 @@ class TestProductionTrustDefaults(unittest.TestCase):
             fetch_usage.main()
         payload = buffer.getvalue()
         data = json.loads(payload)
-        self.assertEqual(len(data["providers"]), 13)
+        self.assertEqual(len(data["providers"]), 14)
         self.assertEqual(data["providers"][1]["id"], "openrouter")
         # The loader really ran (the key reached the process) …
         self.assertEqual(os.environ.get("OPENROUTER_API_KEY"), key)
@@ -862,7 +862,7 @@ class TestProductionTrustDefaults(unittest.TestCase):
                 mock.patch("sys.stdout", buffer), mock.patch("sys.stderr", errors):
             fetch_usage.main()
         data = json.loads(buffer.getvalue())
-        self.assertEqual(len(data["providers"]), 13)
+        self.assertEqual(len(data["providers"]), 14)
         # The refusal must actually happen — not merely "also produce JSON".
         self.assertIn("refusing credential file", errors.getvalue())
         self.assertIsNone(os.environ.get("OPENROUTER_API_KEY"))
