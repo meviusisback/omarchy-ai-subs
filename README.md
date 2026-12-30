@@ -92,7 +92,7 @@ Settings (panel dropdowns or the shell's `setBarWidget` IPC), with defaults:
 | `dsPeakClock` | `false` | `true` / `false` |
 | `defaultSub` | `opencode` | `opencode`, `openrouter`, `deftrouter`, `claude`, `codex`, `deepseek`, `kimi`, `novita`, `zai`, `alibaba`, `arcee`, `commandcode`, `copilot`, `cursor` |
 
-Provider → credential mapping (the `hermesEnvFile` keys are loaded into the environment first and override same-named exported variables, then Bitwarden fills what is still missing when enabled, then the provider's own file is used when no key is set):
+Provider → credential mapping (the `hermesEnvFile` keys are held in a private in-process key table first and override same-named exported variables, then Bitwarden fills what is still missing when enabled, then the provider's own file is used when no key is set):
 
 | Provider | Key (env file) | Native fallback |
 |---|---|---|
@@ -131,7 +131,7 @@ hermes secrets bitwarden status
 After that the fetcher resolves whatever key the `.env` file does not have by running `bws secret list <project>` with that bootstrap token. Guarantees:
 
 - **`.env` values always win** — a key already in the file is never overridden.
-- Fetched values are never written to disk: they live in the fetcher's process environment only for the duration of one run. A 0600 config file *is* written into a private temporary directory and removed when the call returns. The bootstrap token is placed in the `bws` child environment by design, so the child and anything it spawns receive it; it never appears in argv or on stdin.
+- Fetched values are never written to disk: they live in the fetcher's private in-process key table (never `os.environ`, never argv) only for the duration of one run. A 0600 config file *is* written into a private temporary directory and removed when the call returns. The bootstrap token is placed in the `bws` child environment by design, so the child and anything it spawns receive it; it never appears in argv or on stdin.
 - Not configured → no `bws` process is spawned at all and no request is made.
 - `server_url` must be `https://` without embedded credentials, a query or fragment, a valid numeric port, and no `"`/`\` that could escape the TOML string; `project_id` must be a UUID, and the token variable must be a Bitwarden-shaped name. An invalid endpoint is refused outright (it is never silently replaced by a fallback).
 - The effective endpoint is always the validated one passed explicitly with `--server-url`, which makes the local `~/.config/bws/config` (or `$BWS_CONFIG_FILE`) profile inert on this invocation. A local `server_base` that names a different endpoint still aborts the fetch as a fail-closed signal against two sources of truth (when no `server_base` is set, `server_api`/`server_identity` are compared instead). Mismatch logs show only `scheme://host/path`, never query or fragment.
