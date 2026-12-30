@@ -84,6 +84,8 @@ class BwsTestCase(unittest.TestCase):
 
     def setUp(self):
         self._env_snapshot = dict(os.environ)
+        self._keys_snapshot = dict(fetch_usage._LOADED_KEYS)
+        fetch_usage._LOADED_KEYS.clear()
         shutil.rmtree(self.root, ignore_errors=True)
         os.makedirs(self.root, mode=0o700)
         os.chmod(self.root, 0o700)
@@ -105,6 +107,8 @@ class BwsTestCase(unittest.TestCase):
     def tearDown(self):
         os.environ.clear()
         os.environ.update(self._env_snapshot)
+        fetch_usage._LOADED_KEYS.clear()
+        fetch_usage._LOADED_KEYS.update(self._keys_snapshot)
 
     # -- fixture builders ---------------------------------------------------
     def write_helper(self, mode=0o755, payload=PAYLOAD):
@@ -209,6 +213,7 @@ printf '%s' {shlex.quote(json.dumps(payload))}
         self.assertFalse(os.path.exists(self.capture),
                          "the rejected helper ran and recorded its input")
         self.assertNotIn("OPENROUTER_API_KEY", os.environ)
+        self.assertIsNone(fetch_usage._read_key("OPENROUTER_API_KEY"))
 
 
 class TestVerifiedHelper(BwsTestCase):
@@ -217,7 +222,8 @@ class TestVerifiedHelper(BwsTestCase):
         self.write_config()
         ok, _ = self.run_loader()
         self.assertTrue(ok)
-        self.assertEqual(os.environ.get("OPENROUTER_API_KEY"), "vault-key")
+        self.assertEqual(fetch_usage._read_key("OPENROUTER_API_KEY"), "vault-key")
+        self.assertNotIn("OPENROUTER_API_KEY", os.environ)
         captured = self.read_capture()
         self.assertIn("secret", captured["ARGV"])
         self.assertIn("list", captured["ARGV"])
@@ -309,14 +315,16 @@ class TestPinnedEndpoint(BwsTestCase):
         position = argv.index("--server-url")
         self.assertEqual(argv[position + 1], "https://vault.example.com")
 
-    def test_default_endpoint_is_passed_explicitly(self):
+    def test_unset_endpoint_is_refused_before_spawn(self):
+        # Fail closed (README): unset server_url must never silently default
+        # to the US cloud and present the bootstrap token there.
         self.write_helper()
         self.write_config(server_url=None)
-        ok, _ = self.run_loader()
-        self.assertTrue(ok)
-        argv = self.read_capture()["ARGV"].splitlines()
-        position = argv.index("--server-url")
-        self.assertEqual(argv[position + 1], fetch_usage.DEFAULT_BWS_SERVER_URL)
+        ok, errors = self.run_loader()
+        self.assertFalse(ok)
+        self.assertIn("server_url is not set", errors)
+        self.assertFalse(os.path.exists(self.capture),
+                         "bws ran with a defaulted endpoint")
 
     def test_local_profile_endpoint_mismatch_aborts(self):
         self.write_helper()
@@ -453,7 +461,7 @@ class TestExecutedDescriptor(BwsTestCase):
                      "printf '%s' '[]'\n")
         os.chmod(helper, 0o755)
         secrets = fetch_usage._fetch_bws_secrets(
-            fd, TOKEN, PROJECT_ID, fetch_usage.DEFAULT_BWS_SERVER_URL)
+            fd, TOKEN, PROJECT_ID, "https://vault.bitwarden.com")
         self.assertIsNotNone(secrets)
         self.assertTrue(os.path.exists(self.capture),
                         "the held inode did not run")

@@ -122,7 +122,18 @@ COMMANDCODE_PLAN_ALLOWANCES = {
 }
 
 
+# Keys resolved from credential files (Hermes .env, Bitwarden) live in this
+# private in-process table, never in os.environ: /proc/<pid>/environ is
+# readable by every local user on hosts without hidepid, so a key copied
+# there would be exposed for the whole process life. _read_key consults the
+# table first (a loaded file wins, including an explicitly empty value),
+# then the real environment for variables the user exported themselves.
+_LOADED_KEYS: dict[str, str] = {}
+
+
 def _read_key(env_name: str) -> str | None:
+    if env_name in _LOADED_KEYS:
+        return _LOADED_KEYS[env_name] or None
     value = os.environ.get(env_name, "").strip()
     return value or None
 
@@ -575,7 +586,7 @@ def _read_github_oauth_token() -> SentinelToken | None:
     the gh CLI ``hosts.yml``, then ``apps.json``.  A token gh stored for another
     host is declined, not repurposed.
     """
-    env_token = os.environ.get("GITHUB_TOKEN", "").strip()
+    env_token = _read_key("GITHUB_TOKEN")
     if env_token:
         return SentinelToken(env_token)
 
@@ -1560,7 +1571,7 @@ _ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
 def load_hermes_dotenv(path: str, roots=None, max_bytes: int = MAX_CREDENTIAL_BYTES,
                        uid=None, ancestor_uids=(0,), trust_root: str = "/") -> bool:
-    """Load KEY=VALUE pairs from a Hermes .env file into os.environ.
+    """Load KEY=VALUE pairs from a Hermes .env file into the private key table.
 
     The file is confined to *roots* (the Hermes profile directories by default)
     and validated before a byte is read — see ``confined_path``.  A refused file
@@ -1589,7 +1600,7 @@ def load_hermes_dotenv(path: str, roots=None, max_bytes: int = MAX_CREDENTIAL_BY
         value = value.strip()
         if not _ENV_NAME_RE.match(key):
             continue
-        if "\x00" in value:  # os.environ rejects NUL — skip rather than crash
+        if "\x00" in value:  # a NUL byte could never survive header use — skip it
             continue
         if key in _ENV_DENYLIST:
             print(f"hermes-usage: ignoring {key} from the credential file",
@@ -1607,7 +1618,7 @@ def load_hermes_dotenv(path: str, roots=None, max_bytes: int = MAX_CREDENTIAL_BY
         else:
             # Unquoted value: the first unescaped ' #' starts a comment.
             value = re.split(r"\s+#", value, maxsplit=1)[0].rstrip()
-        os.environ[key] = value.strip()
+        _LOADED_KEYS[key] = value.strip()
     return True
 
 
@@ -1888,7 +1899,6 @@ def _find_bws_binary() -> str | None:
     return real
 
 
-DEFAULT_BWS_SERVER_URL = "https://vault.bitwarden.com"
 # bws's --server-url branch builds Profile::from_url() (state_opt_out: None) and
 # inherits state_opt_out only from a profile literally named "default"; the
 # --profile argument is not consulted there.
@@ -2385,7 +2395,7 @@ def load_bitwarden_provider_keys(env_dir: str, wanted: set[str]) -> bool:
     private HOME/XDG state isolation, not the config flag alone, keeps bws
     session state out of the user's profile.
     """
-    missing = {name for name in wanted if name and name not in os.environ}
+    missing = {name for name in wanted if name and _read_key(name) is None}
     if not missing:
         return True
     cfg = _read_bitwarden_config(os.path.join(env_dir, "config.yaml"))
@@ -2401,7 +2411,7 @@ def load_bitwarden_provider_keys(env_dir: str, wanted: set[str]) -> bool:
               "Bitwarden token variable — using BWS_ACCESS_TOKEN",
               file=sys.stderr)
         token_env = "BWS_ACCESS_TOKEN"
-    token = os.environ.get(token_env, "").strip()
+    token = _read_key(token_env) or ""
     project = (cfg.get("project_id") or "").strip()
     if not token or not project:
         return False
@@ -2410,7 +2420,14 @@ def load_bitwarden_provider_keys(env_dir: str, wanted: set[str]) -> bool:
         print("hermes-usage: secrets.bitwarden.project_id is not a UUID — "
               "ignoring the vault", file=sys.stderr)
         return False
-    server_url = (cfg.get("server_url") or "").strip() or DEFAULT_BWS_SERVER_URL
+    server_url = (cfg.get("server_url") or "").strip()
+    if not server_url:
+        # Fail closed (README promises this): an unset endpoint must never
+        # silently default to the US cloud and present the bootstrap token
+        # there. An EU or self-hosted user sees no-key until they pin it.
+        print("hermes-usage: secrets.bitwarden.server_url is not set — "
+              "refusing the vault", file=sys.stderr)
+        return False
     if not _valid_bitwarden_url(server_url):
         # Fail closed: an unchecked endpoint would receive the token. No
         # fallback to the default once the user explicitly configured one.
@@ -2457,10 +2474,10 @@ def load_bitwarden_provider_keys(env_dir: str, wanted: set[str]) -> bool:
         # newline survives header auth but breaks endpoints built into a URL.
         clean = value.strip()
         if "\x00" in clean:
-            # os.environ rejects NUL (ValueError) — load_hermes_dotenv skips
-            # these at 1391; one bad secret must not kill the whole fetch.
+            # load_hermes_dotenv skips NUL values the same way; one bad
+            # secret must not kill the whole fetch.
             continue
-        os.environ[key] = clean
+        _LOADED_KEYS[key] = clean
         applied += 1
     if applied:
         print(f"hermes-usage: resolved {applied} provider key(s) from Bitwarden",
