@@ -1041,12 +1041,20 @@ def _fetch_deftrouter(api_key: str):
     if available is None:
         return {"kind": "balance", "label": "Private", "value": None, "ratio": None,
                 "detail": "Wallet balance hidden for this key"}
-    if type(available) not in (int, float) or available < 0 or not math.isfinite(available):
+    if type(available) not in (int, float):
         return {"error": "unexpected-response"}
-    amount = f"{available:,.5f}".rstrip("0").rstrip(".")
-    if available > 0 and amount == "0":
+    try:
+        amount_value = float(available)
+    except OverflowError:
+        return {"error": "unexpected-response"}
+    if amount_value < 0 or not math.isfinite(amount_value):
+        return {"error": "unexpected-response"}
+    if amount_value == 0:
+        amount_value = 0.0
+    amount = f"{amount_value:,.5f}".rstrip("0").rstrip(".")
+    if amount_value > 0 and amount == "0":
         amount = "<0.00001"
-    return {"kind": "balance", "label": f"{amount} Cr", "value": available, "ratio": None,
+    return {"kind": "balance", "label": f"{amount} Cr", "value": amount_value, "ratio": None,
             "detail": f"{amount} Credits available to this key"}
 
 

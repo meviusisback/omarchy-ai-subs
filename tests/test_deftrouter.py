@@ -47,5 +47,10 @@ class DeftrouterTests(unittest.TestCase):
     def test_invalid_amount_never_turns_into_a_number(self):
         for body in (None, {}, {"object": "balance"}, {"error": "denied", "available_credits": 20},
                      *({"object": "balance", "available_credits": v}
-                       for v in (True, "50", -1, float("nan"), float("inf")))):
-            self.assertEqual(self.read(body), {"error": "unexpected-response"})
+                       for v in (True, "50", -1, float("nan"), float("inf"), 10**400))):
+             self.assertEqual(self.read(body), {"error": "unexpected-response"})
+
+    def test_negative_zero_is_plain_zero(self):
+        result = self.read({"object": "balance", "available_credits": -0.0})
+        self.assertEqual(result["label"], "0 Cr")
+        self.assertEqual(result["value"], 0.0)
