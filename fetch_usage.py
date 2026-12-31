@@ -21,7 +21,7 @@ Provider mapping (display -> vendor -> metric):
   OC OpenCode Go      % used (rolling 5h / weekly / monthly)
   OR OpenRouter       USD credits remaining
   DT Deftrouter       spendable Credits after reservations and key caps
-  ML MartLLM         USD available now (+ what running jobs hold)
+  ML MartLLM         USD available now (what running jobs hold: JSON detail only)
   CC Command Code     % used (rolling 5h / weekly / monthly) + USD balance remaining
   CL Claude Code      collector-backed
   CX Codex            collector-backed
@@ -663,7 +663,7 @@ def _read_cursor_token() -> SentinelToken | None:
 # --------------------------------------------------------------------------- #
 _TOKEN_PATTERN = re.compile(
     r"(ghp_[A-Za-z0-9]{36,}|gho_[A-Za-z0-9]{36,}|"
-    r"cur_[A-Za-z0-9]{20,}|"
+    r"cur_[A-Za-z0-9]{20,}|mart_[A-Za-z0-9\-_]{20,}|ull_[A-Za-z0-9\-_]{20,}|"
     r"sk-[A-Za-z0-9\-_]{20,}|sk-ant-[A-Za-z0-9\-_]{20,})"
 )
 
@@ -1076,14 +1076,19 @@ def _fetch_martllm(api_key: str):
     for requests and generation jobs still running and comes back when they
     end, less what they cost."""
     body = _request_json(MARTLLM_BALANCE_URL, api_key)
-    if not isinstance(body, dict) or body.get("object") != "balance":
+    if not isinstance(body, dict) or body.get("object") != "balance" \
+            or "available_usd" not in body or "held_usd" not in body:
         return {"error": "unexpected-response"}
-    available, held = body.get("available_usd"), body.get("held_usd", 0)
+    available, held = body["available_usd"], body["held_usd"]
     if type(available) not in (int, float) or type(held) not in (int, float):
         return {"error": "unexpected-response"}
-    if not math.isfinite(available) or not math.isfinite(held):
+    try:
+        available, held = float(available), float(held)
+    except OverflowError:
         return {"error": "unexpected-response"}
-    available, held = max(0.0, float(available)), max(0.0, float(held))
+    if available < 0 or held < 0 or not math.isfinite(available) or not math.isfinite(held):
+        return {"error": "unexpected-response"}
+    available, held = available + 0.0, held + 0.0  # -0.0 -> 0.0
     detail = f"${available:,.2f} available"
     if held >= 0.005:
         detail += f", ${held:,.2f} held for running jobs"

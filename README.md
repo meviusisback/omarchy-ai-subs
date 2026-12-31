@@ -99,7 +99,7 @@ Provider → credential mapping (the `hermesEnvFile` keys are held in a private 
 | opencode | `OPENCODE_GO_API_KEY`, `OPENCODE_ZEN_API_KEY` | — |
 | openrouter | `OPENROUTER_API_KEY` | — |
 | deftrouter | `DEFTROUTER_API_KEY` | [Spendable Credits](https://deftrouter.com/help) after pending reservations and key limits. A private wallet shows `Private`. |
-| martllm | `MARTLLM_API_KEY` | USD available to new requests (`GET /v1/balance`); what running jobs hold is shown apart. Key: [martllm.com](https://martllm.com/signup?ref=agent:omarchy-ai-subs&next=/dashboard/keys) |
+| martllm | `MARTLLM_API_KEY` | USD available to new requests (`GET /v1/balance`); what running jobs hold is in the JSON `detail` field only. Key: [martllm.com](https://martllm.com/signup?ref=agent:omarchy-ai-subs&next=/dashboard/keys) |
 | claude | — (local session data, no key) | `~/.local/state/omarchy/agents/usage/claude.json` (the same collector record the built-in Agents widget uses) |
 | codex | — (local session data, no key) | `~/.local/state/omarchy/agents/usage/codex.json` |
 | deepseek | `DEEPSEEK_API_KEY` | `~/.deepseek/config.toml` |

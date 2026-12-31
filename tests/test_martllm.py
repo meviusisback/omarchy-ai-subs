@@ -36,11 +36,24 @@ class MartLLMTests(unittest.TestCase):
         result = self.read({"object": "balance", "balance_usd": 5, "held_usd": 0, "available_usd": 5})
         self.assertEqual(result["detail"], "$5.00 available")
 
+    def test_minus_zero_and_rounding_edges(self):
+        result = self.read({"object": "balance", "available_usd": -0.0, "held_usd": 0.004})
+        self.assertEqual(result["label"], "$0.00")
+        self.assertEqual(result["detail"], "$0.00 available")
+        result = self.read({"object": "balance", "available_usd": 1, "held_usd": 0.005})
+        self.assertEqual(result["detail"], "$1.00 available, $0.01 held for running jobs")
+
     def test_invalid_amount_never_turns_into_a_number(self):
         for body in (None, {}, {"object": "balance"}, {"error": {"code": "invalid_api_key"}},
                      *({"object": "balance", "available_usd": v, "held_usd": 0}
                        for v in (True, "50", None, float("nan"), float("inf"))),
-                     {"object": "balance", "available_usd": 1, "held_usd": "x"}):
+                     {"object": "balance", "available_usd": 1, "held_usd": "x"},
+                     {"object": "balance", "available_usd": 1},
+                     {"object": "credit", "available_usd": 1, "held_usd": 0},
+                     {"object": "balance", "available_usd": 10**400, "held_usd": 0},
+                     {"object": "balance", "available_usd": 1, "held_usd": 10**400},
+                     {"object": "balance", "available_usd": -0.01, "held_usd": 0},
+                     {"object": "balance", "available_usd": 1, "held_usd": -1}):
             self.assertEqual(self.read(body), {"error": "unexpected-response"})
 
 
