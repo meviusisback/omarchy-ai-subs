@@ -21,6 +21,7 @@ Provider mapping (display -> vendor -> metric):
   OC OpenCode Go      % used (rolling 5h / weekly / monthly)
   OR OpenRouter       USD credits remaining
   DT Deftrouter       spendable Credits after reservations and key caps
+  ML MartLLM         USD available now (+ what running jobs hold)
   CC Command Code     % used (rolling 5h / weekly / monthly) + USD balance remaining
   CL Claude Code      collector-backed
   CX Codex            collector-backed
@@ -71,6 +72,7 @@ except ImportError:
 # --------------------------------------------------------------------------- #
 USAGE_API_URL = "https://opencode.ai/zen/go/v1/usage"
 DEFTROUTER_BALANCE_URL = "https://api.deftrouter.com/v1/balance"
+MARTLLM_BALANCE_URL = "https://api.martllm.com/v1/balance"
 OPENROUTER_CREDITS_URL = "https://openrouter.ai/api/v1/credits"
 DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
 KIMI_BALANCE_URL = "https://api.moonshot.cn/v1/users/me/balance"
@@ -1069,6 +1071,26 @@ def _fetch_deftrouter(api_key: str):
             "detail": f"{amount} Credits available to this key"}
 
 
+def _fetch_martllm(api_key: str):
+    """available_usd is what new requests can spend now; held_usd is set aside
+    for requests and generation jobs still running and comes back when they
+    end, less what they cost."""
+    body = _request_json(MARTLLM_BALANCE_URL, api_key)
+    if not isinstance(body, dict) or body.get("object") != "balance":
+        return {"error": "unexpected-response"}
+    available, held = body.get("available_usd"), body.get("held_usd", 0)
+    if type(available) not in (int, float) or type(held) not in (int, float):
+        return {"error": "unexpected-response"}
+    if not math.isfinite(available) or not math.isfinite(held):
+        return {"error": "unexpected-response"}
+    available, held = max(0.0, float(available)), max(0.0, float(held))
+    detail = f"${available:,.2f} available"
+    if held >= 0.005:
+        detail += f", ${held:,.2f} held for running jobs"
+    return {"kind": "balance", "label": f"${available:,.2f}", "value": round(available, 2),
+            "ratio": None, "detail": detail}
+
+
 def _fetch_deepseek(api_key: str):
     body = _request_json(DEEPSEEK_BALANCE_URL, api_key)
     infos = body.get("balance_infos") if isinstance(body, dict) else None
@@ -1526,6 +1548,7 @@ PROVIDER_SPECS = [
     {"id": "opencode", "name": "OpenCode Go", "display": "OC", "logo": "opencode", "key_envs": ["OPENCODE_GO_API_KEY", "OPENCODE_ZEN_API_KEY"], "fetch": _fetch_opencode},
     {"id": "openrouter", "name": "OpenRouter", "display": "OR", "logo": "openrouter", "key_envs": ["OPENROUTER_API_KEY"], "fetch": _fetch_openrouter},
     {"id": "deftrouter", "name": "Deftrouter", "display": "DT", "logo": "", "key_envs": ["DEFTROUTER_API_KEY"], "fetch": _fetch_deftrouter},
+    {"id": "martllm", "name": "MartLLM", "display": "ML", "logo": "", "key_envs": ["MARTLLM_API_KEY"], "fetch": _fetch_martllm},
     {"id": "claude", "name": "Claude Code", "display": "CL", "logo": "claude", "local": True, "fetch": _fetch_claude},
     {"id": "codex", "name": "Codex", "display": "CX", "logo": "openai", "local": True, "fetch": _fetch_codex},
     {"id": "deepseek", "name": "DeepSeek", "display": "DS", "logo": "deepseek", "key_envs": ["DEEPSEEK_API_KEY"], "native_toml": {"file": "~/.deepseek/config.toml", "path": ["api_key"]}, "fetch": _fetch_deepseek},
