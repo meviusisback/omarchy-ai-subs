@@ -673,24 +673,40 @@ def _scrub_error(text: str) -> str:
     return _TOKEN_PATTERN.sub("<REDACTED>", text)
 
 
-class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Follow redirects only within the same origin (scheme + host) so the
-    Authorization (API key) header is never forwarded elsewhere and never
-    downgraded to plaintext. Any other redirect raises HTTPError."""
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every HTTP redirect without reading or following the response.
+
+    Closing the response and raising HTTPError with fp=None keeps the
+    Authorization header on-origin, never downgrades to plaintext, and keeps a
+    provider's redirect response within the same memory budget as any other
+    response.  All 3xx handlers are re-aliased explicitly because the stdlib
+    binds the base ``http_error_302`` function object directly to
+    301/303/307/308.
+    """
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        try:
+            fp.close()
+        except Exception:
+            pass
+        raise urllib.error.HTTPError(
+            req.full_url, code, "redirect refused", headers, None
+        )
+
+    http_error_301 = http_error_302
+    http_error_303 = http_error_302
+    http_error_307 = http_error_302
+    http_error_308 = http_error_302
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        new = urllib.request.urlparse(newurl)
-        old = urllib.request.urlparse(req.full_url)
-        if (new.scheme, new.netloc) != (old.scheme, old.netloc):
-            raise urllib.error.HTTPError(
-                req.full_url, code, "cross-origin redirect refused", headers, fp
-            )
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        # Defense in depth: never build a follow-up request, even if a caller
+        # invokes this hook directly instead of via http_error_30x.
+        return None
 
 
 _DEFAULT_SSL_CONTEXT = ssl.create_default_context()
 _OPENER = urllib.request.build_opener(
-    _SameOriginRedirectHandler(),
+    _NoRedirectHandler(),
     urllib.request.HTTPSHandler(context=_DEFAULT_SSL_CONTEXT),
 )
 
@@ -698,7 +714,8 @@ _OPENER = urllib.request.build_opener(
 def _request_json(url: str, api_key: str):
     # OpenCode's edge rejects the default Python-urllib User-Agent with 403,
     # so we send a browser-like one everywhere. The Authorization header is
-    # never forwarded off-origin (see _SameOriginRedirectHandler).
+    # never forwarded off-origin because every redirect is refused (see
+    # _NoRedirectHandler).
     request = urllib.request.Request(
         url,
         headers={
@@ -720,7 +737,7 @@ def _request_usage(api_key: str):
 
 def _request_public_json(url: str):
     # Unauthenticated GET for public calendars (Nager.Date): same TLS context
-    # and same-origin redirect policy as the vendor calls, but deliberately no
+    # and no-redirect policy as the vendor calls, but deliberately no
     # Authorization header — there is no secret to send.
     request = urllib.request.Request(
         url,
